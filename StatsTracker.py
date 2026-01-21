@@ -1,0 +1,374 @@
+"""Basketball Stats Tracker (MVP) — Streamlit
+
+Why Streamlit?
+- You know Python best
+- Runs in a browser (tablet/laptop friendly)
+- Quick UI with minimal boilerplate
+
+Run:
+  pip install streamlit pandas
+  streamlit run app.py
+
+Notes:
+- This MVP logs events (player + action). Stats are derived from the event log.
+- Includes Undo and CSV exports (events + player stats).
+- Start small: 2M/2X/3M/3X/TO. Extend later (FT, rebounds, assists, etc.).
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Dict, List, Optional
+
+import pandas as pd
+import streamlit as st
+
+# ----------------------------
+# Domain model
+# ----------------------------
+
+ACTIONS = {
+    "2PT MADE": {"pts": 2, "fgm": 1, "fga": 1, "fg2m": 1, "fg2a": 1},
+    "2PT MISS": {"pts": 0, "fgm": 0, "fga": 1, "fg2m": 0, "fg2a": 1},
+    "3PT MADE": {"pts": 3, "fgm": 1, "fga": 1, "fg3m": 1, "fg3a": 1},
+    "3PT MISS": {"pts": 0, "fgm": 0, "fga": 1, "fg3m": 0, "fg3a": 1},
+    "TURNOVER": {"pts": 0, "tov": 1},
+}
+
+
+@dataclass(frozen=True)
+class Player:
+    id: str
+    name: str
+    number: str
+    team_id: str
+
+
+@dataclass(frozen=True)
+class Team:
+    id: str
+    name: str
+
+
+@dataclass
+class Event:
+    ts_iso: str
+    period: int
+    team_id: str
+    player_id: str
+    action: str
+
+
+# ----------------------------
+# Helpers
+# ----------------------------
+
+def _init_state() -> None:
+    if "teams" not in st.session_state:
+        st.session_state.teams: Dict[str, Team] = {}
+    if "players" not in st.session_state:
+        st.session_state.players: Dict[str, Player] = {}
+    if "events" not in st.session_state:
+        st.session_state.events: List[Event] = []
+    if "period" not in st.session_state:
+        st.session_state.period = 1
+
+
+def _make_id(prefix: str, name: str) -> str:
+    # Simple deterministic-ish id generator
+    safe = "".join(ch.lower() for ch in name.strip() if ch.isalnum())
+    return f"{prefix}_{safe}_{abs(hash(name)) % 10_000}"
+
+
+def compute_player_stats(players: Dict[str, Player], events: List[Event]) -> pd.DataFrame:
+    # Start with zeros for all players
+    rows = []
+    for p in players.values():
+        rows.append(
+            {
+                "player_id": p.id,
+                "team_id": p.team_id,
+                "#": p.number,
+                "Player": p.name,
+                "PTS": 0,
+                "FGM": 0,
+                "FGA": 0,
+                "3PM": 0,
+                "3PA": 0,
+                "2PM": 0,
+                "2PA": 0,
+                "TOV": 0,
+            }
+        )
+
+    df = pd.DataFrame(rows)
+
+    if not events:
+        # Add percentages cleanly
+        df["FG%"] = 0.0
+        df["3P%"] = 0.0
+        df["2P%"] = 0.0
+        return df
+
+    # Aggregate from events
+    agg: Dict[str, Dict[str, int]] = {}
+    for e in events:
+        if e.action not in ACTIONS:
+            continue
+        if e.player_id not in agg:
+            agg[e.player_id] = {k: 0 for k in ["pts", "fgm", "fga", "fg3m", "fg3a", "fg2m", "fg2a", "tov"]}
+        contrib = ACTIONS[e.action]
+        for k, v in contrib.items():
+            agg[e.player_id][k] = agg[e.player_id].get(k, 0) + int(v)
+
+    # Apply to dataframe
+    for pid, s in agg.items():
+        mask = df["player_id"] == pid
+        df.loc[mask, "PTS"] += s.get("pts", 0)
+        df.loc[mask, "FGM"] += s.get("fgm", 0)
+        df.loc[mask, "FGA"] += s.get("fga", 0)
+        df.loc[mask, "3PM"] += s.get("fg3m", 0)
+        df.loc[mask, "3PA"] += s.get("fg3a", 0)
+        df.loc[mask, "2PM"] += s.get("fg2m", 0)
+        df.loc[mask, "2PA"] += s.get("fg2a", 0)
+        df.loc[mask, "TOV"] += s.get("tov", 0)
+
+    # Percentages
+    def pct(m, a):
+        return (m / a * 100.0) if a else 0.0
+
+    df["FG%"] = [pct(m, a) for m, a in zip(df["FGM"], df["FGA"])]
+    df["3P%"] = [pct(m, a) for m, a in zip(df["3PM"], df["3PA"])]
+    df["2P%"] = [pct(m, a) for m, a in zip(df["2PM"], df["2PA"])]
+
+    return df
+
+
+def compute_team_score(team_id: str, players: Dict[str, Player], events: List[Event]) -> int:
+    pts = 0
+    for e in events:
+        if e.team_id != team_id:
+            continue
+        pts += int(ACTIONS.get(e.action, {}).get("pts", 0))
+    return pts
+
+
+def events_to_df(events: List[Event], players: Dict[str, Player], teams: Dict[str, Team]) -> pd.DataFrame:
+    rows = []
+    for e in events:
+        p = players.get(e.player_id)
+        t = teams.get(e.team_id)
+        rows.append(
+            {
+                "timestamp": e.ts_iso,
+                "period": e.period,
+                "team": t.name if t else e.team_id,
+                "player": f"#{p.number} {p.name}" if p else e.player_id,
+                "action": e.action,
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def log_event(team_id: str, player_id: str, action: str) -> None:
+    st.session_state.events.append(
+        Event(
+            ts_iso=datetime.now().isoformat(timespec="seconds"),
+            period=int(st.session_state.period),
+            team_id=team_id,
+            player_id=player_id,
+            action=action,
+        )
+    )
+
+
+def undo_last() -> None:
+    if st.session_state.events:
+        st.session_state.events.pop()
+
+
+# ----------------------------
+# UI
+# ----------------------------
+
+st.set_page_config(page_title="Basketball Stats Tracker (MVP)", layout="wide")
+
+_init_state()
+
+st.title("🏀 Basketball Stats Tracker (MVP)")
+
+with st.sidebar:
+    st.header("Setup")
+
+    c1, c2 = st.columns(2)
+
+    with c1:
+        team_a_name = st.text_input("Team A name", value="Home")
+    with c2:
+        team_b_name = st.text_input("Team B name", value="Away")
+
+    if st.button("Create / Reset Game", type="primary"):
+        st.session_state.teams = {}
+        st.session_state.players = {}
+        st.session_state.events = []
+        st.session_state.period = 1
+
+        ta = Team(id=_make_id("team", team_a_name), name=team_a_name)
+        tb = Team(id=_make_id("team", team_b_name), name=team_b_name)
+        st.session_state.teams[ta.id] = ta
+        st.session_state.teams[tb.id] = tb
+
+    st.divider()
+
+    st.header("Add players")
+
+    if st.session_state.teams:
+        team_options = {t.name: t.id for t in st.session_state.teams.values()}
+        team_sel_name = st.selectbox("Team", options=list(team_options.keys()))
+        team_sel_id = team_options[team_sel_name]
+
+        pnum = st.text_input("Jersey #", value="")
+        pname = st.text_input("Player name", value="")
+        if st.button("Add player"):
+            if not pname.strip():
+                st.warning("Enter a player name.")
+            else:
+                pid = _make_id("player", f"{team_sel_id}:{pnum}:{pname}")
+                st.session_state.players[pid] = Player(id=pid, name=pname.strip(), number=pnum.strip(), team_id=team_sel_id)
+    else:
+        st.info("Create/reset the game first.")
+
+    st.divider()
+    st.header("Game controls")
+
+    st.session_state.period = st.number_input("Period", min_value=1, max_value=10, value=int(st.session_state.period), step=1)
+
+    colu1, colu2 = st.columns(2)
+    with colu1:
+        if st.button("Undo last event"):
+            undo_last()
+    with colu2:
+        if st.button("Clear events"):
+            st.session_state.events = []
+
+
+if not st.session_state.teams:
+    st.info("Use the sidebar to create the game and add players.")
+    st.stop()
+
+# Split into two big sections: logging + stats
+left, right = st.columns([1.25, 1.0], gap="large")
+
+with left:
+    st.subheader("Log events")
+
+    teams = list(st.session_state.teams.values())
+
+    # Build roster by team
+    players_by_team: Dict[str, List[Player]] = {t.id: [] for t in teams}
+    for p in st.session_state.players.values():
+        players_by_team.setdefault(p.team_id, []).append(p)
+    for tid in players_by_team:
+        players_by_team[tid].sort(key=lambda x: (x.number, x.name))
+
+    # Action buttons row
+    st.caption("Pick an action, then click a player.")
+    action_cols = st.columns(len(ACTIONS))
+    for i, action in enumerate(ACTIONS.keys()):
+        if action_cols[i].button(action, use_container_width=True, key=f"action_{action}"):
+            st.session_state["selected_action"] = action
+
+    selected_action = st.session_state.get("selected_action")
+    if not selected_action:
+        st.warning("Select an action above.")
+
+    # Player grids by team
+    tcols = st.columns(2)
+
+    for idx, t in enumerate(teams[:2]):
+        with tcols[idx]:
+            st.markdown(f"### {t.name}")
+            score = compute_team_score(t.id, st.session_state.players, st.session_state.events)
+            st.metric("Score", score)
+
+            roster = players_by_team.get(t.id, [])
+            if not roster:
+                st.info("No players yet.")
+            else:
+                # Render as a grid of buttons
+                per_row = 3
+                for r in range(0, len(roster), per_row):
+                    row_players = roster[r : r + per_row]
+                    btn_cols = st.columns(per_row)
+                    for j in range(per_row):
+                        if j >= len(row_players):
+                            btn_cols[j].empty()
+                            continue
+                        p = row_players[j]
+                        label = f"#{p.number} {p.name}" if p.number else p.name
+                        if btn_cols[j].button(label, use_container_width=True, key=f"pbtn_{p.id}"):
+                            if not selected_action:
+                                st.warning("Select an action first.")
+                            else:
+                                log_event(team_id=t.id, player_id=p.id, action=selected_action)
+
+    st.divider()
+    st.subheader("Play-by-play")
+    ev_df = events_to_df(st.session_state.events, st.session_state.players, st.session_state.teams)
+    if ev_df.empty:
+        st.write("No events yet.")
+    else:
+        st.dataframe(ev_df.iloc[::-1], use_container_width=True, height=280)  # newest first
+
+
+with right:
+    st.subheader("Live stats")
+
+    stats_df = compute_player_stats(st.session_state.players, st.session_state.events)
+
+    # Add team names and sort
+    team_name_by_id = {t.id: t.name for t in st.session_state.teams.values()}
+    stats_df.insert(1, "Team", stats_df["team_id"].map(team_name_by_id))
+
+    # Nice ordering
+    display_cols = ["Team", "#", "Player", "PTS", "FGM", "FGA", "FG%", "2PM", "2PA", "2P%", "3PM", "3PA", "3P%", "TOV"]
+    stats_df = stats_df.sort_values(["Team", "#", "Player"], ascending=[True, True, True])
+
+    st.dataframe(stats_df[display_cols], use_container_width=True, height=420)
+
+    st.divider()
+    st.subheader("Export")
+
+    # Events CSV
+    if not ev_df.empty:
+        csv_events = ev_df.to_csv(index=False).encode("utf-8")
+        st.download_button(
+            "Download events_playbyplay.csv",
+            data=csv_events,
+            file_name="events_playbyplay.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+
+    # Player stats CSV
+    csv_stats = stats_df[display_cols].to_csv(index=False).encode("utf-8")
+    st.download_button(
+        "Download player_stats.csv",
+        data=csv_stats,
+        file_name="player_stats.csv",
+        mime="text/csv",
+        use_container_width=True,
+    )
+
+    # Simple JSON export (events)
+    if st.session_state.events:
+        json_rows = [e.__dict__ for e in st.session_state.events]
+        json_str = pd.Series([json_rows]).to_json(orient="records")
+        st.download_button(
+            "Download game_events.json",
+            data=json_str.encode("utf-8"),
+            file_name="game_events.json",
+            mime="application/json",
+            use_container_width=True,
+        )
