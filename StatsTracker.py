@@ -22,6 +22,7 @@ from datetime import datetime
 from typing import Dict, List, Optional
 import json
 import os
+import time
 
 import pandas as pd
 import streamlit as st
@@ -138,6 +139,18 @@ def _init_state() -> None:
         st.session_state.events: List[Event] = []
     if "period" not in st.session_state:
         st.session_state.period = 1
+    if "period_length_minutes" not in st.session_state:
+        st.session_state.period_length_minutes = 10
+    if "timer_running" not in st.session_state:
+        st.session_state.timer_running = False
+    if "timer_paused" not in st.session_state:
+        st.session_state.timer_paused = False
+    if "timer_start_time" not in st.session_state:
+        st.session_state.timer_start_time = None
+    if "timer_pause_time" not in st.session_state:
+        st.session_state.timer_pause_time = None
+    if "timer_time_elapsed" not in st.session_state:
+        st.session_state.timer_time_elapsed = 0
 
 
 def _make_id(prefix: str, name: str) -> str:
@@ -253,6 +266,48 @@ def undo_last() -> None:
         st.session_state.events.pop()
 
 
+def start_timer() -> None:
+    st.session_state.timer_running = True
+    st.session_state.timer_paused = False
+    st.session_state.timer_start_time = time.time()
+    st.session_state.timer_time_elapsed = 0
+
+
+def pause_timer() -> None:
+    st.session_state.timer_paused = True
+    st.session_state.timer_pause_time = time.time()
+
+
+def resume_timer() -> None:
+    if st.session_state.timer_paused and st.session_state.timer_pause_time:
+        elapsed_pause = time.time() - st.session_state.timer_pause_time
+        st.session_state.timer_start_time += elapsed_pause
+        st.session_state.timer_paused = False
+
+
+def stop_timer() -> None:
+    st.session_state.timer_running = False
+    st.session_state.timer_paused = False
+    st.session_state.timer_start_time = None
+    st.session_state.timer_pause_time = None
+    st.session_state.timer_time_elapsed = 0
+
+
+def get_timer_display() -> tuple[int, int, int]:
+    """Return (minutes, seconds, remaining_time) for display"""
+    period_seconds = st.session_state.period_length_minutes * 60
+    
+    if st.session_state.timer_running and st.session_state.timer_start_time and not st.session_state.timer_paused:
+        elapsed = time.time() - st.session_state.timer_start_time
+        st.session_state.timer_time_elapsed = elapsed
+    
+    remaining = max(0, period_seconds - st.session_state.timer_time_elapsed)
+    minutes = int(remaining // 60)
+    seconds = int(remaining % 60)
+    
+    return minutes, seconds, remaining
+
+
 # ----------------------------
 # UI
 # ----------------------------
@@ -340,6 +395,47 @@ with st.sidebar:
     st.header("Game controls")
 
     st.session_state.period = st.number_input("Period", min_value=1, max_value=10, value=int(st.session_state.period), step=1)
+    
+    st.session_state.period_length_minutes = st.number_input("Period length (minutes)", min_value=1, max_value=60, value=int(st.session_state.period_length_minutes), step=1)
+
+    st.subheader("Timer")
+    
+    # Display timer
+    minutes, seconds, remaining = get_timer_display()
+    timer_display = f"{minutes:02d}:{seconds:02d}"
+    st.metric("Time remaining", timer_display)
+    
+    # Timer controls
+    timer_col1, timer_col2, timer_col3, timer_col4 = st.columns(4)
+    
+    with timer_col1:
+        if st.button("Start", use_container_width=True):
+            if not st.session_state.timer_running:
+                start_timer()
+                st.rerun()
+    
+    with timer_col2:
+        if st.button("Pause", use_container_width=True):
+            if st.session_state.timer_running and not st.session_state.timer_paused:
+                pause_timer()
+                st.rerun()
+    
+    with timer_col3:
+        if st.button("Resume", use_container_width=True):
+            if st.session_state.timer_running and st.session_state.timer_paused:
+                resume_timer()
+                st.rerun()
+    
+    with timer_col4:
+        if st.button("Stop", use_container_width=True):
+            if st.session_state.timer_running:
+                stop_timer()
+                st.rerun()
+    
+    # Auto-rerun when timer is running
+    if st.session_state.timer_running and not st.session_state.timer_paused:
+        time.sleep(0.1)
+        st.rerun()
 
     colu1, colu2 = st.columns(2)
     with colu1:
