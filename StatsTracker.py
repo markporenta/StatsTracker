@@ -17,9 +17,11 @@ Notes:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, asdict
 from datetime import datetime
 from typing import Dict, List, Optional
+import json
+import os
 
 import pandas as pd
 import streamlit as st
@@ -58,6 +60,69 @@ class Event:
     team_id: str
     player_id: str
     action: str
+
+
+@dataclass
+class StoredPlayer:
+    """Player stored in database (without team_id, as they're not always on a team)"""
+    id: str
+    name: str
+    number: str
+
+
+# ----------------------------
+# Database functions (Player persistence)
+# ----------------------------
+
+PLAYERS_DB_FILE = "players_db.json"
+
+
+def load_players_db() -> Dict[str, StoredPlayer]:
+    """Load all players from JSON database."""
+    if not os.path.exists(PLAYERS_DB_FILE):
+        return {}
+    try:
+        with open(PLAYERS_DB_FILE, "r") as f:
+            data = json.load(f)
+            return {pid: StoredPlayer(**p) for pid, p in data.items()}
+    except Exception as e:
+        st.error(f"Error loading players database: {e}")
+        return {}
+
+
+def save_players_db(players: Dict[str, StoredPlayer]) -> None:
+    """Save all players to JSON database."""
+    try:
+        with open(PLAYERS_DB_FILE, "w") as f:
+            data = {pid: asdict(p) for pid, p in players.items()}
+            json.dump(data, f, indent=2)
+    except Exception as e:
+        st.error(f"Error saving players database: {e}")
+
+
+def add_player_to_db(name: str, number: str) -> Optional[str]:
+    """Add a new player to the database and return their ID."""
+    if not name.strip():
+        return None
+    
+    db_players = load_players_db()
+    pid = _make_id("player", f"{name}:{number}")
+    
+    # Check if player already exists
+    if pid in db_players:
+        return pid
+    
+    db_players[pid] = StoredPlayer(id=pid, name=name.strip(), number=number.strip())
+    save_players_db(db_players)
+    return pid
+
+
+def delete_player_from_db(player_id: str) -> None:
+    """Delete a player from the database."""
+    db_players = load_players_db()
+    if player_id in db_players:
+        del db_players[player_id]
+        save_players_db(db_players)
 
 
 # ----------------------------
@@ -192,12 +257,11 @@ def undo_last() -> None:
 # UI
 # ----------------------------
 
-st.set_page_config(page_title="Basketball Stats Tracker (MVP)", layout="wide")
+st.set_page_config(page_title="Basketball Stats Tracker (TheRealMVP)", layout="wide")
 
 _init_state()
 
-st.title("🏀 Basketball Stats Tracker (MVP)")
-
+st.title("🏀 Basketball Stats Tracker (TheRealMVP)")
 with st.sidebar:
     st.header("Setup")
 
@@ -228,14 +292,47 @@ with st.sidebar:
         team_sel_name = st.selectbox("Team", options=list(team_options.keys()))
         team_sel_id = team_options[team_sel_name]
 
+        # Load available players from database
+        db_players = load_players_db()
+        
+        if db_players:
+            st.subheader("From saved players:")
+            # Sort players by jersey number, then by name
+            sorted_players = sorted(db_players.items(), key=lambda x: (int(x[1].number) if x[1].number.isdigit() else 999, x[1].name))
+            player_options = {f"#{p.number} {p.name}": pid for pid, p in sorted_players}
+            selected_player = st.selectbox("Select saved player", options=list(player_options.keys()), key="saved_player_select")
+            
+            if st.button("Add saved player to team"):
+                selected_pid = player_options[selected_player]
+                db_player = db_players[selected_pid]
+                # Create a Player with team_id for the game
+                game_player_id = _make_id("player", f"{team_sel_id}:{db_player.number}:{db_player.name}")
+                st.session_state.players[game_player_id] = Player(
+                    id=game_player_id,
+                    name=db_player.name,
+                    number=db_player.number,
+                    team_id=team_sel_id
+                )
+                st.success(f"Added {db_player.name} to {team_sel_name}!")
+        
+        st.subheader("Or create new player:")
         pnum = st.text_input("Jersey #", value="")
         pname = st.text_input("Player name", value="")
-        if st.button("Add player"):
+        if st.button("Add new player"):
             if not pname.strip():
                 st.warning("Enter a player name.")
             else:
-                pid = _make_id("player", f"{team_sel_id}:{pnum}:{pname}")
-                st.session_state.players[pid] = Player(id=pid, name=pname.strip(), number=pnum.strip(), team_id=team_sel_id)
+                # Add to database
+                db_pid = add_player_to_db(pname, pnum)
+                # Add to current game
+                game_player_id = _make_id("player", f"{team_sel_id}:{pnum}:{pname}")
+                st.session_state.players[game_player_id] = Player(
+                    id=game_player_id,
+                    name=pname.strip(),
+                    number=pnum.strip(),
+                    team_id=team_sel_id
+                )
+                st.success("Player added and saved to database!")
     else:
         st.info("Create/reset the game first.")
 
@@ -251,6 +348,25 @@ with st.sidebar:
     with colu2:
         if st.button("Clear events"):
             st.session_state.events = []
+
+    st.divider()
+    st.header("Manage players database")
+    
+    db_players = load_players_db()
+    
+    if db_players:
+        st.subheader("Saved players:")
+        for pid, p in sorted(db_players.items(), key=lambda x: (x[1].name, x[1].number)):
+            col1, col2, col3 = st.columns([2, 1, 0.8])
+            with col1:
+                st.write(f"#{p.number} {p.name}")
+            with col3:
+                if st.button("Delete", key=f"del_{pid}"):
+                    delete_player_from_db(pid)
+                    st.success("Player deleted!")
+                    st.rerun()
+    else:
+        st.info("No saved players yet. Create one above!")
 
 
 if not st.session_state.teams:
