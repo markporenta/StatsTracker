@@ -151,6 +151,8 @@ def _init_state() -> None:
         st.session_state.timer_pause_time = None
     if "timer_time_elapsed" not in st.session_state:
         st.session_state.timer_time_elapsed = 0
+    if "timer_total_paused" not in st.session_state:
+        st.session_state.timer_total_paused = 0.0
     if "team_colors" not in st.session_state:
         st.session_state.team_colors: Dict[str, str] = {}
 
@@ -192,18 +194,18 @@ def compute_player_stats(players: Dict[str, Player], events: List[Event]) -> pd.
         return df
 
     # Aggregate from events
-    agg: Dict[str, Dict[str, int]] = {}
+    agg: Dict[str, Dict[str, int]] = {} # dictionary of players and dictionaries of their stats
     for e in events:
         if e.action not in ACTIONS:
             continue
         if e.player_id not in agg:
             agg[e.player_id] = {k: 0 for k in ["pts", "fgm", "fga", "fg3m", "fg3a", "fg2m", "fg2a", "tov"]}
         contrib = ACTIONS[e.action]
-        for k, v in contrib.items():
-            agg[e.player_id][k] = agg[e.player_id].get(k, 0) + int(v)
+        for k, v in contrib.items(): # k is the stat, v is the value to add
+            agg[e.player_id][k] = agg[e.player_id].get(k, 0) + int(v) # add action value to current value, get(k,0) is to make it zero if there is no current value yet
 
     # Apply to dataframe
-    for pid, s in agg.items():
+    for pid, s in agg.items(): # pid is the player id, s is the stats dictionary
         mask = df["player_id"] == pid
         df.loc[mask, "PTS"] += s.get("pts", 0)
         df.loc[mask, "FGM"] += s.get("fgm", 0)
@@ -225,7 +227,7 @@ def compute_player_stats(players: Dict[str, Player], events: List[Event]) -> pd.
     return df
 
 
-def compute_team_score(team_id: str, players: Dict[str, Player], events: List[Event]) -> int:
+def compute_team_score(team_id: str, events: List[Event]) -> int:
     pts = 0
     for e in events:
         if e.team_id != team_id:
@@ -278,10 +280,14 @@ def start_timer() -> None:
     st.session_state.timer_running = True
     st.session_state.timer_paused = False
     st.session_state.timer_start_time = time.time()
+    st.session_state.timer_pause_time = None
     st.session_state.timer_time_elapsed = 0
+    st.session_state.timer_total_paused = 0.0
 
 
 def pause_timer() -> None:
+    if not st.session_state.timer_running or st.session_state.timer_paused:
+        return
     st.session_state.timer_paused = True
     st.session_state.timer_pause_time = time.time()
 
@@ -289,8 +295,9 @@ def pause_timer() -> None:
 def resume_timer() -> None:
     if st.session_state.timer_paused and st.session_state.timer_pause_time:
         elapsed_pause = time.time() - st.session_state.timer_pause_time
-        st.session_state.timer_start_time += elapsed_pause
+        st.session_state.timer_total_paused += elapsed_pause
         st.session_state.timer_paused = False
+        st.session_state.timer_pause_time = None
 
 
 def stop_timer() -> None:
@@ -299,6 +306,7 @@ def stop_timer() -> None:
     st.session_state.timer_start_time = None
     st.session_state.timer_pause_time = None
     st.session_state.timer_time_elapsed = 0
+    st.session_state.timer_total_paused = 0.0
 
 
 def reset_timer() -> None:
@@ -308,16 +316,23 @@ def reset_timer() -> None:
     st.session_state.timer_start_time = None
     st.session_state.timer_pause_time = None
     st.session_state.timer_time_elapsed = 0
+    st.session_state.timer_total_paused = 0.0
 
 
 def get_timer_display() -> tuple[int, int, int]:
     """Return (minutes, seconds, remaining_time) for display"""
     period_seconds = st.session_state.period_length_minutes * 60
-    
-    if st.session_state.timer_running and st.session_state.timer_start_time and not st.session_state.timer_paused:
-        elapsed = time.time() - st.session_state.timer_start_time
-        st.session_state.timer_time_elapsed = elapsed
-    
+
+    elapsed = st.session_state.timer_time_elapsed
+
+    if st.session_state.timer_running and st.session_state.timer_start_time:
+        if st.session_state.timer_paused and st.session_state.timer_pause_time:
+            # Frozen at pause moment
+            elapsed = st.session_state.timer_pause_time - st.session_state.timer_start_time - st.session_state.timer_total_paused
+        else:
+            elapsed = time.time() - st.session_state.timer_start_time - st.session_state.timer_total_paused
+        st.session_state.timer_time_elapsed = max(0.0, elapsed)
+
     remaining = max(0, period_seconds - st.session_state.timer_time_elapsed)
     minutes = int(remaining // 60)
     seconds = int(remaining % 60)
@@ -525,7 +540,7 @@ with left_team:
     if len(teams) > 0:
         t = teams[0]
         st.markdown(f"<div style='border-left: 5px solid {team_a_color}; padding-left: 10px;'><h3>{t.name}</h3></div>", unsafe_allow_html=True)
-        score = compute_team_score(t.id, st.session_state.players, st.session_state.events)
+        score = compute_team_score(t.id, st.session_state.events)
         st.metric("Score", score)
 
         roster = players_by_team.get(t.id, [])
@@ -601,7 +616,7 @@ with right_team:
     if len(teams) > 1:
         t = teams[1]
         st.markdown(f"<div style='border-left: 5px solid {team_b_color}; padding-left: 10px;'><h3>{t.name}</h3></div>", unsafe_allow_html=True)
-        score = compute_team_score(t.id, st.session_state.players, st.session_state.events)
+        score = compute_team_score(t.id, st.session_state.events)
         st.metric("Score", score)
 
         roster = players_by_team.get(t.id, [])
