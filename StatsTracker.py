@@ -44,6 +44,7 @@ ACTIONS = {
 class Player:
     id: str
     name: str
+    nickname: str
     number: str
     team_id: str
 
@@ -68,6 +69,7 @@ class StoredPlayer:
     """Player stored in database (without team_id, as they're not always on a team)"""
     id: str
     name: str
+    nickname: str
     number: str
 
 
@@ -101,7 +103,7 @@ def save_players_db(players: Dict[str, StoredPlayer]) -> None:
         st.error(f"Error saving players database: {e}")
 
 
-def add_player_to_db(name: str, number: str) -> Optional[str]:
+def add_player_to_db(name: str, number: str, nickname: str = "") -> Optional[str]:
     """Add a new player to the database and return their ID."""
     if not name.strip():
         return None
@@ -113,7 +115,11 @@ def add_player_to_db(name: str, number: str) -> Optional[str]:
     if pid in db_players:
         return pid
     
-    db_players[pid] = StoredPlayer(id=pid, name=name.strip(), number=number.strip())
+    # Use first word of name as fallback nickname
+    first_name = name.strip().split()[0]
+    final_nickname = nickname.strip() or first_name
+    
+    db_players[pid] = StoredPlayer(id=pid, name=name.strip(), nickname=final_nickname, number=number.strip())
     save_players_db(db_players)
     return pid
 
@@ -155,6 +161,18 @@ def _init_state() -> None:
         st.session_state.timer_total_paused = 0.0
     if "team_colors" not in st.session_state:
         st.session_state.team_colors: Dict[str, str] = {}
+    if "pnum" not in st.session_state:
+        st.session_state.pnum = ""
+    if "pname" not in st.session_state:
+        st.session_state.pname = ""
+    if "pnick" not in st.session_state:
+        st.session_state.pnick = ""
+    if "temp_pnum" not in st.session_state:
+        st.session_state.temp_pnum = ""
+    if "temp_pname" not in st.session_state:
+        st.session_state.temp_pname = ""
+    if "temp_pnick" not in st.session_state:
+        st.session_state.temp_pnick = ""
 
 
 def _make_id(prefix: str, name: str) -> str:
@@ -355,10 +373,10 @@ with st.sidebar:
     c1, c2 = st.columns(2)
 
     with c1:
-        team_a_name = st.text_input("Team A name", value="Beli")
+        team_a_name = st.text_input("Team A name", value="Beli", key = "team_a_name")
         team_a_color = st.color_picker("Team A color", value="#FFFFFF", key="team_a_color")
     with c2:
-        team_b_name = st.text_input("Team B name", value="Črni")
+        team_b_name = st.text_input("Team B name", value="Črni", key="team_b_name")
         team_b_color = st.color_picker("Team B color", value="#000000", key="team_b_color")
 
     if st.button("Create / Reset Game", type="primary"):
@@ -397,34 +415,48 @@ with st.sidebar:
             if st.button("Add saved player to team"):
                 selected_pid = player_options[selected_player]
                 db_player = db_players[selected_pid]
-                # Create a Player with team_id for the game
-                game_player_id = _make_id("player", f"{team_sel_id}:{db_player.number}:{db_player.name}")
-                st.session_state.players[game_player_id] = Player(
-                    id=game_player_id,
+                # Use the persistent player id so it stays consistent across games
+                st.session_state.players[selected_pid] = Player(
+                    id=selected_pid,
                     name=db_player.name,
+                    nickname=db_player.nickname,
                     number=db_player.number,
                     team_id=team_sel_id
                 )
                 st.success(f"Added {db_player.name} to {team_sel_name}!")
         
         st.subheader("Or create new player:")
-        pnum = st.text_input("Jersey #", value="")
-        pname = st.text_input("Player name", value="")
-        if st.button("Add new player"):
-            if not pname.strip():
-                st.warning("Enter a player name.")
-            else:
-                # Add to database
-                db_pid = add_player_to_db(pname, pnum)
-                # Add to current game
-                game_player_id = _make_id("player", f"{team_sel_id}:{pnum}:{pname}")
-                st.session_state.players[game_player_id] = Player(
-                    id=game_player_id,
-                    name=pname.strip(),
-                    number=pnum.strip(),
+        st.text_input("Jersey #", key="pnum")
+        st.text_input("Player name", key="pname")
+        st.text_input("Nickname (optional)", key="pnick")
+
+        st.write(f"Adding player: {st.session_state.temp_pnum}, {st.session_state.temp_pname}, {st.session_state.temp_pnick}")
+
+        def clear_player_inputs():
+            st.session_state.temp_pnum = st.session_state.pnum
+            st.session_state.pnum = ""
+            st.session_state.temp_pname = st.session_state.pname
+            st.session_state.pname = ""
+            st.session_state.temp_pnick = st.session_state.pnick
+            st.session_state.pnick = ""
+        
+        if st.button("Add new player", on_click=clear_player_inputs): 
+            if st.session_state.temp_pnum.strip() and st.session_state.temp_pname.strip():
+                db_pid = add_player_to_db(st.session_state.temp_pname, st.session_state.temp_pnum, st.session_state.temp_pnick)
+                # Use the persistent db player id so it remains stable across games
+                st.session_state.players[db_pid] = Player(
+                    id=db_pid,
+                    name=st.session_state.temp_pname.strip(),
+                    nickname=st.session_state.temp_pnick.strip(),
+                    number=st.session_state.temp_pnum.strip(),
                     team_id=team_sel_id
                 )
                 st.success("Player added and saved to database!")
+                st.session_state.temp_pnum=""
+                st.session_state.temp_pname=""
+                st.session_state.temp_pnick=""
+            else:
+                st.warning("Enter a player name.")
     else:
         st.info("Create/reset the game first.")
 
